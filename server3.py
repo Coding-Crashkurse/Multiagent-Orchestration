@@ -1,5 +1,3 @@
-from a2a.types import AgentSkill
-
 from agent_base import run_agent_server
 from mcp_hotel import book_hotel, get_hotel_booking, offer_hotel, search_hotels
 
@@ -39,20 +37,20 @@ SYSTEM_PROMPT = (
     "offer details with a clear note that nothing was booked."
 )
 
-SKILL = AgentSkill(
-    id="hotel_booking",
-    name="Hotel search, offer & booking",
-    description=(
+SKILL = {
+    "id": "hotel_booking",
+    "name": "Hotel search, offer & booking",
+    "description": (
         "Searches hotels, creates non-binding hotel offers (offer_hotel) "
         "and performs binding bookings on explicit request (book_hotel)."
     ),
-    tags=["hotel", "accommodation", "offer", "booking", "lodging"],
-    examples=[
+    "tags": ["hotel", "accommodation", "offer", "booking", "lodging"],
+    "examples": [
         "Non-binding hotel offer in Mallorca from 15-22 August 2025",
         "4-star hotel in Rome",
         "Book hotel HT001 bindingly",
     ],
-)
+}
 
 if __name__ == "__main__":
     run_agent_server(

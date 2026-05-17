@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import base64
 import logging
 import sys
-import uuid
 from pathlib import Path
 
 for _s in (sys.stdout, sys.stderr):
@@ -18,24 +16,13 @@ load_dotenv()
 
 import httpx
 import uvicorn
-from a2a.client import A2ACardResolver, A2AClient
-from a2a.types import (
-    FilePart,
-    Message,
-    MessageSendParams,
-    Part,
-    Role,
-    SendMessageRequest,
-    SendMessageSuccessResponse,
-    Task,
-    TextPart,
-)
-from a2a.utils import get_message_text
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
+
+from agent_base import a2a_call
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [Client] %(message)s",
@@ -46,7 +33,6 @@ BASE_DIR = Path(__file__).parent
 INVOICES_DIR = BASE_DIR / "invoices"
 INVOICES_DIR.mkdir(exist_ok=True)
 ORCHESTRATOR_URL = "http://localhost:9001"
-AGENT_CARD_PATH = "/.well-known/agent-card.json"
 MAX_HISTORY_TURNS = 10
 
 app = FastAPI(title="Vacation Booking")
@@ -72,44 +58,6 @@ def _clean_history(hist: list[dict] | None) -> list[dict]:
     return out
 
 
-def _parse_task(result: Message | Task) -> tuple[str, str | None]:
-    if isinstance(result, Message):
-        return get_message_text(result) or "(empty answer)", None
-
-    texts: list[str] = []
-    if result.status and result.status.message:
-        texts.append(get_message_text(result.status.message))
-    for msg in result.history or []:
-        if msg.role == Role.agent:
-            texts.append(get_message_text(msg))
-
-    pdf_name: str | None = None
-    for art in result.artifacts or []:
-        for p in art.parts:
-            root = p.root
-            if isinstance(root, TextPart):
-                texts.append(root.text)
-            elif isinstance(root, FilePart):
-                f = root.file
-                fname = getattr(f, "name", None) or art.name or "invoice.pdf"
-                data = getattr(f, "bytes", None)
-                if data:
-                    try:
-                        (INVOICES_DIR / fname).write_bytes(
-                            base64.b64decode(data)
-                        )
-                        pdf_name = fname
-                    except Exception:
-                        log.exception("Could not save PDF artifact")
-    seen, ordered = set(), []
-    for t in texts:
-        t = (t or "").strip()
-        if t and t not in seen:
-            seen.add(t)
-            ordered.append(t)
-    return ("\n\n".join(ordered) or "(empty answer)"), pdf_name
-
-
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
     return templates.TemplateResponse(request, "index.html")
@@ -124,24 +72,11 @@ async def chat(body: ChatIn):
     hist = _clean_history(body.history)
     log.info("Request: %s (history: %d entries)", msg, len(hist))
     try:
-        async with httpx.AsyncClient(timeout=180.0) as hc:
-            resolver = A2ACardResolver(hc, ORCHESTRATOR_URL,
-                                       agent_card_path=AGENT_CARD_PATH)
-            card = await resolver.get_agent_card()
-            client = A2AClient(hc, agent_card=card)
-            req = SendMessageRequest(
-                id=uuid.uuid4().hex,
-                params=MessageSendParams(
-                    message=Message(
-                        role=Role.user,
-                        parts=[Part(root=TextPart(text=msg))],
-                        message_id=uuid.uuid4().hex,
-                        kind="message",
-                    ),
-                    metadata={"history": hist} if hist else None,
-                ),
-            )
-            resp = await client.send_message(req)
+        text, files = await a2a_call(
+            ORCHESTRATOR_URL, msg,
+            {"history": hist} if hist else None,
+            timeout=180.0,
+        )
     except httpx.ConnectError:
         return JSONResponse({
             "response": "The orchestrator (Agent 1) is unreachable. Please "
@@ -152,16 +87,17 @@ async def chat(body: ChatIn):
         log.exception("Error in /chat")
         return JSONResponse({"response": f"Error: {exc}", "pdf_url": None})
 
-    root = resp.root
-    if not isinstance(root, SendMessageSuccessResponse):
-        return JSONResponse({
-            "response": f"Error from orchestrator: {root.error.message}",
-            "pdf_url": None,
-        })
-    text, pdf_name = _parse_task(root.result)
-    pdf_url = f"/invoices/{pdf_name}" if pdf_name else None
-    log.info("Answer sent (PDF: %s)", pdf_name)
-    return JSONResponse({"response": text, "pdf_url": pdf_url})
+    pdf_url = None
+    for fname, data, _mt in files:
+        try:
+            safe = Path(fname).name
+            (INVOICES_DIR / safe).write_bytes(data)
+            pdf_url = f"/invoices/{safe}"
+        except Exception:
+            log.exception("Could not save PDF artifact")
+    log.info("Answer sent (PDF: %s)", pdf_url)
+    return JSONResponse({"response": text or "(empty answer)",
+                         "pdf_url": pdf_url})
 
 
 @app.get("/invoices/{filename}")

@@ -1,12 +1,12 @@
-# Startet/stoppt alle Services NICHT-BLOCKIEREND (Windows / PowerShell).
+# Starts/stops all services NON-BLOCKING (Windows / PowerShell).
 #
-#   ./start.ps1            -> startet alles im Hintergrund, Terminal bleibt frei
-#   ./start.ps1 -Status    -> zeigt, welche Services laufen
-#   ./start.ps1 -Stop      -> beendet alle Services
-#   ./start.ps1 -Windows   -> startet in sichtbaren Fenstern (Logs live sehen)
+#   ./start.ps1            -> start everything in background, terminal stays free
+#   ./start.ps1 -Status    -> show which services are running
+#   ./start.ps1 -Stop      -> stop all services
+#   ./start.ps1 -Windows   -> start in visible windows (see logs live)
 #
-# Logs liegen in ./logs/<service>.log
-# (ASCII-only gehalten, da Windows PowerShell 5.1 .ps1 ohne BOM als cp1252 liest)
+# Logs are in ./logs/<service>.log
+# (kept ASCII-only, since Windows PowerShell 5.1 reads .ps1 without BOM as cp1252)
 
 param([switch]$Stop, [switch]$Status, [switch]$Windows)
 
@@ -16,9 +16,9 @@ Set-Location $root
 $env:PYTHONUTF8 = "1"
 
 $Services = @(
-    @{ Name = "agent2-flug";         File = "server2.py"; Port = 9002 },
+    @{ Name = "agent2-flight";       File = "server2.py"; Port = 9002 },
     @{ Name = "agent3-hotel";        File = "server3.py"; Port = 9003 },
-    @{ Name = "agent4-mietwagen";    File = "server4.py"; Port = 9004 },
+    @{ Name = "agent4-car";          File = "server4.py"; Port = 9004 },
     @{ Name = "agent5-invoice";      File = "server5.py"; Port = 9005 },
     @{ Name = "agent1-orchestrator"; File = "server1.py"; Port = 9001 },
     @{ Name = "client-webui";        File = "client.py";  Port = 8000 }
@@ -42,20 +42,20 @@ if ($Status) {
 
 if ($Stop) {
     $procs = Get-SvcProcs
-    if (-not $procs) { Write-Host "Keine Services aktiv."; return }
+    if (-not $procs) { Write-Host "No services running."; return }
     $procs | ForEach-Object {
         try {
             Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop
-            Write-Host "gestoppt PID $($_.ProcessId)"
+            Write-Host "stopped PID $($_.ProcessId)"
         } catch {}
     }
-    Write-Host "Alle Services gestoppt."
+    Write-Host "All services stopped."
     return
 }
 
 # --- Start ---
 if (Get-SvcProcs) {
-    Write-Host "Services laufen bereits. Erst './start.ps1 -Stop' ausfuehren." -ForegroundColor Yellow
+    Write-Host "Services are already running. Run './start.ps1 -Stop' first." -ForegroundColor Yellow
     return
 }
 
@@ -76,22 +76,22 @@ function Start-Svc($svc) {
     }
 }
 
-Write-Host "Starte Agenten 2-5 (9002-9005)..." -ForegroundColor Green
+Write-Host "Starting agents 2-5 (9002-9005)..." -ForegroundColor Green
 Start-Svc $Services[0]; Start-Svc $Services[1]
 Start-Svc $Services[2]; Start-Svc $Services[3]
-Write-Host "Warte 8s bis die Agenten bereit sind..." -ForegroundColor Yellow
+Write-Host "Waiting 8s for the agents to be ready..." -ForegroundColor Yellow
 Start-Sleep -Seconds 8
 
-Write-Host "Starte Orchestrator (9001)..." -ForegroundColor Green
+Write-Host "Starting orchestrator (9001)..." -ForegroundColor Green
 Start-Svc $Services[4]
 Start-Sleep -Seconds 4
 
-Write-Host "Starte Client Web-UI (8000)..." -ForegroundColor Green
+Write-Host "Starting client web UI (8000)..." -ForegroundColor Green
 Start-Svc $Services[5]
 
 Write-Host ""
-Write-Host "Fertig - Terminal ist wieder frei." -ForegroundColor Cyan
-Write-Host "Web-UI:   http://localhost:8000"
-Write-Host "Status:   ./start.ps1 -Status"
-Write-Host "Stoppen:  ./start.ps1 -Stop"
-Write-Host "Logs:     ./logs/*.log"
+Write-Host "Done - terminal is free again." -ForegroundColor Cyan
+Write-Host "Web UI:  http://localhost:8000"
+Write-Host "Status:  ./start.ps1 -Status"
+Write-Host "Stop:    ./start.ps1 -Stop"
+Write-Host "Logs:    ./logs/*.log"

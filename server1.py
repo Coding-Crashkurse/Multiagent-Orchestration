@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import base64
 import logging
 import os
 import re
 import sys
-import uuid
 from pathlib import Path
 from typing import TypedDict
 
@@ -20,32 +18,22 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import httpx
-import uvicorn
-from a2a.client import A2ACardResolver, A2AClient
+from a2a.client import A2ACardResolver
 from a2a.server.agent_execution import AgentExecutor, RequestContext
-from a2a.server.apps import A2AStarletteApplication
 from a2a.server.events import EventQueue
-from a2a.server.request_handlers import DefaultRequestHandler
-from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
-from a2a.types import (
-    AgentCapabilities,
-    AgentCard,
-    AgentSkill,
-    FilePart,
-    FileWithBytes,
-    Message,
-    MessageSendParams,
-    Part,
-    Role,
-    SendMessageRequest,
-    SendMessageSuccessResponse,
-    Task,
-    TextPart,
-)
-from a2a.utils import get_message_text, new_agent_text_message
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
+
+from agent_base import (
+    AGENT_CARD_PATH,
+    a2a_call,
+    emit_text,
+    emit_text_and_file,
+    make_card,
+    request_metadata,
+    serve,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -55,7 +43,6 @@ logging.basicConfig(
 log = logging.getLogger("Orchestrator")
 
 PORT = 9001
-AGENT_CARD_PATH = "/.well-known/agent-card.json"
 INVOICES_DIR = Path(__file__).parent / "invoices"
 INVOICES_DIR.mkdir(exist_ok=True)
 DEFAULT_CUSTOMER = "Valued customer"
@@ -79,55 +66,17 @@ def make_llm() -> ChatOpenAI:
     return ChatOpenAI(model="gpt-4o-mini", temperature=0)
 
 
-def _extract_text(result: Message | Task) -> str:
-    if isinstance(result, Message):
-        return get_message_text(result)
-    parts: list[str] = []
-    if result.status and result.status.message:
-        parts.append(get_message_text(result.status.message))
-    for msg in result.history or []:
-        if msg.role == Role.agent:
-            parts.append(get_message_text(msg))
-    for art in result.artifacts or []:
-        for p in art.parts:
-            if isinstance(p.root, TextPart):
-                parts.append(p.root.text)
-    return "\n".join(t for t in parts if t).strip()
-
-
 async def call_sub_agent(
     name: str, base_url: str, message: str,
     history: list[dict] | None = None,
 ) -> str:
     log.info("Delegating to '%s' (%s): %s", name, base_url, message)
     try:
-        async with httpx.AsyncClient(timeout=120.0) as hc:
-            resolver = A2ACardResolver(
-                hc, base_url, agent_card_path=AGENT_CARD_PATH
-            )
-            card = await resolver.get_agent_card()
-            client = A2AClient(hc, agent_card=card)
-            req = SendMessageRequest(
-                id=uuid.uuid4().hex,
-                params=MessageSendParams(
-                    message=Message(
-                        role=Role.user,
-                        parts=[Part(root=TextPart(text=message))],
-                        message_id=uuid.uuid4().hex,
-                        kind="message",
-                    ),
-                    metadata={"history": history} if history else None,
-                ),
-            )
-            resp = await client.send_message(req)
-            root = resp.root
-            if isinstance(root, SendMessageSuccessResponse):
-                text = _extract_text(root.result)
-                log.info("Reply from '%s': %s", name,
-                         text.replace("\n", " | ")[:200])
-                return text or "(empty answer)"
-            log.error("A2A error from '%s': %s", name, root.error)
-            return f"The {name} service reported an error: {root.error.message}"
+        meta = {"history": history} if history else None
+        text, _files = await a2a_call(base_url, message, meta)
+        log.info("Reply from '%s': %s", name,
+                 text.replace("\n", " | ")[:200])
+        return text or "(empty answer)"
     except httpx.ConnectError:
         return (
             f"The {name} service is currently unreachable. Please make sure "
@@ -149,42 +98,11 @@ async def call_invoice_agent(
     log.info("Delegating to invoice agent (%s) for customer '%s'",
              INVOICE_AGENT_URL, customer)
     try:
-        async with httpx.AsyncClient(timeout=120.0) as hc:
-            resolver = A2ACardResolver(
-                hc, INVOICE_AGENT_URL, agent_card_path=AGENT_CARD_PATH
-            )
-            card = await resolver.get_agent_card()
-            client = A2AClient(hc, agent_card=card)
-            req = SendMessageRequest(
-                id=uuid.uuid4().hex,
-                params=MessageSendParams(
-                    message=Message(
-                        role=Role.user,
-                        parts=[Part(root=TextPart(text=payload))],
-                        message_id=uuid.uuid4().hex,
-                        kind="message",
-                    )
-                ),
-            )
-            resp = await client.send_message(req)
-            root = resp.root
-            if not isinstance(root, SendMessageSuccessResponse):
-                return (f"Invoice agent error: {root.error.message}",
-                        None, None)
-            result = root.result
-            text = _extract_text(result)
-            if isinstance(result, Task):
-                for art in result.artifacts or []:
-                    for p in art.parts:
-                        if isinstance(p.root, FilePart):
-                            f = p.root.file
-                            data = getattr(f, "bytes", None)
-                            fname = (getattr(f, "name", None)
-                                     or art.name or "invoice.pdf")
-                            if data:
-                                return (text,
-                                        base64.b64decode(data), fname)
-            return text or "(no invoice received)", None, None
+        text, files = await a2a_call(INVOICE_AGENT_URL, payload)
+        if files:
+            fname, data, _mt = files[0]
+            return text, data, fname
+        return text or "(no invoice received)", None, None
     except httpx.ConnectError:
         return ("The invoice service is unreachable "
                 f"({INVOICE_AGENT_URL}).", None, None)
@@ -287,14 +205,14 @@ async def _load_agent_cards() -> None:
                 )
                 card = await resolver.get_agent_card()
                 skills = "; ".join(
-                    f"{s.name} ({', '.join(s.tags or [])})"
+                    f"{s.name} ({', '.join(s.tags)})"
                     for s in card.skills
                 )
                 summ.append(f"- '{key}': {card.name} - {card.description} "
                             f"Skills: {skills}")
                 ex = []
                 for s in card.skills:
-                    ex += list(s.examples or [])
+                    ex += list(s.examples)
                 ex_txt = ("  Examples: "
                           + "; ".join(f'"{e}"' for e in ex[:3])) if ex else ""
                 friendly.append(
@@ -314,15 +232,15 @@ async def agent_card_summary() -> str:
 async def capability_text() -> str:
     await _load_agent_cards()
     own_skills = "\n".join(
-        f"- {s.name}: {s.description}" for s in AGENT_CARD.skills
+        f"- {s['name']}: {s['description']}" for s in ORCH_SKILLS
     )
     examples = []
-    for s in AGENT_CARD.skills:
-        examples += list(s.examples or [])
+    for s in ORCH_SKILLS:
+        examples += list(s.get("examples", []))
     ex_txt = "; ".join(f'"{e}"' for e in examples[:4])
     agents = _AGENT_CARD_CACHE.get("capability", "")
     return (
-        f"I am {AGENT_CARD.name}. {AGENT_CARD.description}\n\n"
+        f"I am {ORCH_NAME}. {ORCH_DESCRIPTION}\n\n"
         f"My capabilities:\n{own_skills}\n\n"
         f"For this I coordinate these specialists:\n{agents}\n\n"
         f"Examples you can say: {ex_txt}"
@@ -563,25 +481,17 @@ GRAPH = build_graph()
 class OrchestratorExecutor(AgentExecutor):
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         user_text = context.get_user_input()
-        history = (context.metadata or {}).get("history") or []
+        history = request_metadata(context).get("history") or []
         log.info("=== New orchestrator request: %s (history: %d) ===",
                  user_text, len(history))
-        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
-        await updater.submit()
-        await updater.start_work()
         try:
             final_state = await GRAPH.ainvoke(
                 {"user_message": user_text, "history": history}
             )
         except Exception as exc:
             log.exception("Orchestrator graph failed")
-            await updater.failed(
-                new_agent_text_message(
-                    f"Internal orchestrator error: {exc}",
-                    context.context_id,
-                    context.task_id,
-                )
-            )
+            await emit_text(event_queue, context,
+                            f"Internal orchestrator error: {exc}")
             return
 
         response_text = final_state.get(
@@ -590,123 +500,97 @@ class OrchestratorExecutor(AgentExecutor):
         invoice_path = final_state.get("invoice_path")
         if invoice_path and Path(invoice_path).exists():
             pdf_bytes = Path(invoice_path).read_bytes()
-            b64 = base64.b64encode(pdf_bytes).decode("ascii")
-            await updater.add_artifact(
-                [
-                    Part(
-                        root=FilePart(
-                            file=FileWithBytes(
-                                bytes=b64,
-                                mime_type="application/pdf",
-                                name=final_state["invoice_filename"],
-                            )
-                        )
-                    )
-                ],
-                name=final_state["invoice_filename"],
+            await emit_text_and_file(
+                event_queue, context, response_text, pdf_bytes,
+                final_state["invoice_filename"], "application/pdf",
             )
-        await updater.complete(
-            new_agent_text_message(
-                response_text, context.context_id, context.task_id
-            )
-        )
+        else:
+            await emit_text(event_queue, context, response_text)
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
-        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
-        await updater.failed(
-            new_agent_text_message(
-                "Cancellation not supported.",
-                context.context_id, context.task_id
-            )
-        )
+        await emit_text(event_queue, context, "Cancellation not supported.")
 
 
-AGENT_CARD = AgentCard(
-    name="Vacation Orchestrator",
-    description=(
-        "Coordinates vacation bookings: analyzes requests, delegates to "
-        "specialized agents for flight, hotel and rental car, first creates "
-        "a non-binding offer and only books on explicit binding "
-        "confirmation - then the invoice agent generates the PDF invoice. "
-        "Takes the conversation history into account for follow-up "
-        "questions and provides information about its own capabilities."
-    ),
-    version="1.0.0",
-    url=f"http://localhost:{PORT}",
-    capabilities=AgentCapabilities(streaming=False, push_notifications=False),
+ORCH_NAME = "Vacation Orchestrator"
+ORCH_DESCRIPTION = (
+    "Coordinates vacation bookings: analyzes requests, delegates to "
+    "specialized agents for flight, hotel and rental car, first creates a "
+    "non-binding offer and only books on explicit binding confirmation - "
+    "then the invoice agent generates the PDF invoice. Takes the "
+    "conversation history into account for follow-up questions and provides "
+    "information about its own capabilities."
+)
+ORCH_SKILLS = [
+    {
+        "id": "vacation_planning",
+        "name": "Vacation planning & non-binding offer",
+        "description": (
+            "Plans complete trips (flight, hotel, rental car) and first "
+            "delivers a NON-BINDING offer with prices - nothing is booked "
+            "until you explicitly confirm."
+        ),
+        "tags": ["vacation", "travel", "offer", "trip", "planning"],
+        "examples": [
+            "I want to go to Mallorca from 15-22 August 2025, flight and "
+            "hotel for Markus Mueller",
+            "What does a trip to Rome with a rental car cost?",
+            "Plan a trip to New York for 2 people",
+        ],
+    },
+    {
+        "id": "binding_booking_invoice",
+        "name": "Binding booking & PDF invoice",
+        "description": (
+            "Performs the booking only on explicit binding confirmation and "
+            "lets the invoice agent create the total PDF invoice."
+        ),
+        "tags": ["booking", "binding", "invoice", "pdf", "billing"],
+        "examples": [
+            "I book this bindingly",
+            "Yes, book it bindingly and create the invoice",
+        ],
+    },
+    {
+        "id": "follow_up_dialog",
+        "name": "Context-aware follow-up questions",
+        "description": (
+            "Understands follow-up requests based on the prior conversation "
+            "(e.g. 'and a rental car too', 'rather on the 16th')."
+        ),
+        "tags": ["history", "context", "follow-up", "conversation"],
+        "examples": [
+            "and a rental car too",
+            "rather from the 16th to the 23rd",
+        ],
+    },
+    {
+        "id": "assistant_help",
+        "name": "Capability information",
+        "description": (
+            "Answers meta/capability questions about what the assistant can "
+            "do and how it works."
+        ),
+        "tags": ["help", "capabilities", "info", "assistant"],
+        "examples": [
+            "What can you do?",
+            "What can I ask you?",
+            "How does this work?",
+        ],
+    },
+]
+
+AGENT_CARD = make_card(
+    name=ORCH_NAME,
+    description=ORCH_DESCRIPTION,
+    port=PORT,
     default_input_modes=["text/plain"],
     default_output_modes=["text/plain", "application/pdf"],
-    skills=[
-        AgentSkill(
-            id="vacation_planning",
-            name="Vacation planning & non-binding offer",
-            description=(
-                "Plans complete trips (flight, hotel, rental car) and first "
-                "delivers a NON-BINDING offer with prices - nothing is "
-                "booked until you explicitly confirm."
-            ),
-            tags=["vacation", "travel", "offer", "trip", "planning"],
-            examples=[
-                "I want to go to Mallorca from 15-22 August 2025, flight "
-                "and hotel for Markus Mueller",
-                "What does a trip to Rome with a rental car cost?",
-                "Plan a trip to New York for 2 people",
-            ],
-        ),
-        AgentSkill(
-            id="binding_booking_invoice",
-            name="Binding booking & PDF invoice",
-            description=(
-                "Performs the booking only on explicit binding confirmation "
-                "and lets the invoice agent create the total PDF invoice."
-            ),
-            tags=["booking", "binding", "invoice", "pdf", "billing"],
-            examples=[
-                "I book this bindingly",
-                "Yes, book it bindingly and create the invoice",
-            ],
-        ),
-        AgentSkill(
-            id="follow_up_dialog",
-            name="Context-aware follow-up questions",
-            description=(
-                "Understands follow-up requests based on the prior "
-                "conversation (e.g. 'and a rental car too', 'rather on the "
-                "16th')."
-            ),
-            tags=["history", "context", "follow-up", "conversation"],
-            examples=[
-                "and a rental car too",
-                "rather from the 16th to the 23rd",
-            ],
-        ),
-        AgentSkill(
-            id="assistant_help",
-            name="Capability information",
-            description=(
-                "Answers meta/capability questions about what the assistant "
-                "can do and how it works."
-            ),
-            tags=["help", "capabilities", "info", "assistant"],
-            examples=[
-                "What can you do?",
-                "What can I ask you?",
-                "How does this work?",
-            ],
-        ),
-    ],
+    skills=ORCH_SKILLS,
 )
 
 
 def main() -> None:
-    handler = DefaultRequestHandler(
-        agent_executor=OrchestratorExecutor(), task_store=InMemoryTaskStore()
-    )
-    app = A2AStarletteApplication(
-        agent_card=AGENT_CARD, http_handler=handler
-    ).build(agent_card_url=AGENT_CARD_PATH)
-    log.info("Starting orchestrator on http://localhost:%s", PORT)
-    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")
+    serve(AGENT_CARD, OrchestratorExecutor(), PORT, "Orchestrator")
 
 
 if __name__ == "__main__":

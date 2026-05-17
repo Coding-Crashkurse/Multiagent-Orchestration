@@ -1,5 +1,3 @@
-from a2a.types import AgentSkill
-
 from agent_base import run_agent_server
 from mcp_car import book_car, get_car_booking, offer_car, search_cars
 
@@ -37,20 +35,20 @@ SYSTEM_PROMPT = (
     "offer details with a clear note that nothing was booked."
 )
 
-SKILL = AgentSkill(
-    id="car_rental",
-    name="Car search, offer & booking",
-    description=(
+SKILL = {
+    "id": "car_rental",
+    "name": "Car search, offer & booking",
+    "description": (
         "Searches rental cars, creates non-binding offers (offer_car) and "
         "performs binding bookings on explicit request (book_car)."
     ),
-    tags=["car", "rental", "vehicle", "offer", "booking"],
-    examples=[
+    "tags": ["car", "rental", "vehicle", "offer", "booking"],
+    "examples": [
         "Non-binding car rental offer in Mallorca from 15-22 Aug 2025",
         "Rent a car in New York",
         "Book rental car CR001 bindingly",
     ],
-)
+}
 
 if __name__ == "__main__":
     run_agent_server(

@@ -1,5 +1,3 @@
-from a2a.types import AgentSkill
-
 from agent_base import run_agent_server
 from mcp_flight import book_flight, get_booking, offer_flight, search_flights
 
@@ -54,21 +52,21 @@ SYSTEM_PROMPT = (
     "booked."
 )
 
-SKILL = AgentSkill(
-    id="flight_booking",
-    name="Flight search, offer & booking",
-    description=(
+SKILL = {
+    "id": "flight_booking",
+    "name": "Flight search, offer & booking",
+    "description": (
         "Searches flights, creates non-binding flight offers (offer_flight) "
         "and performs binding bookings on explicit request (book_flight). "
         "All flights from/to Munich."
     ),
-    tags=["flight", "offer", "booking", "airline", "fly"],
-    examples=[
+    "tags": ["flight", "offer", "booking", "airline", "fly"],
+    "examples": [
         "Non-binding offer for a flight to Mallorca on 2025-08-15",
         "Flight from Munich to New York",
         "Book flight FL002 bindingly for Markus Mueller",
     ],
-)
+}
 
 if __name__ == "__main__":
     run_agent_server(

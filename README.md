@@ -156,13 +156,19 @@ uv run python mcp_car.py
 
 ## Tech notes
 
-- **`a2a-sdk` is pinned to `0.2.16`.** The current 1.x line has a completely
-  different, low-level/protobuf-based API without `A2AStarletteApplication`.
-  0.2.16 matches the documented high-level API exactly and is the most
-  reliable choice.
+- **`a2a-sdk` is pinned to `1.0.3` (the 1.x line).** This is the
+  protobuf-based API: agent cards and messages are `a2a_pb2.*` protobuf
+  messages, the ASGI app is assembled from `create_agent_card_routes` +
+  `create_jsonrpc_routes` (no `A2AStarletteApplication`), agents enqueue a
+  `Task` then drive it via `TaskUpdater`, and the client uses `ClientFactory`
+  and iterates `StreamResponse` events.
+- `agent_base.py` centralizes all A2A 1.x plumbing (proto card builder,
+  Starlette app runner, `text_part`/`file_part`, metadata→dict, the
+  `a2a_call` client helper, the shared sub-agent executor) so server1–5 and
+  the client share one source of truth.
 - MCP tools (`mcp_*.py`) are defined as `@mcp.tool()` **and** are directly
   importable — the sub-agents use them in-process as LangChain tools. Each
   `mcp_*.py` can additionally run standalone as a stdio MCP server.
-- `agent_base.py` bundles the shared A2A boilerplate for server2/3/4.
 - PDF invoices are written to `invoices/` and returned to the client as an
-  A2A `FilePart` (Base64).
+  A2A artifact: a protobuf `Part` with raw bytes
+  (`Part(raw=…, filename=…, media_type="application/pdf")`).

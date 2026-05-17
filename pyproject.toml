@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Add your description here"
 requires-python = ">=3.13"
 dependencies = [
-    "a2a-sdk==0.2.16",
+    "a2a-sdk==1.0.3",
     "fastapi>=0.136.1",
     "fastmcp>=3.3.1",
     "httpx>=0.28.1",

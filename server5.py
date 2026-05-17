@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import logging
 import os
 import re
@@ -19,21 +18,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-import uvicorn
 from a2a.server.agent_execution import AgentExecutor, RequestContext
-from a2a.server.apps import A2AStarletteApplication
 from a2a.server.events import EventQueue
-from a2a.server.request_handlers import DefaultRequestHandler
-from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
-from a2a.types import (
-    AgentCapabilities,
-    AgentCard,
-    AgentSkill,
-    FilePart,
-    FileWithBytes,
-    Part,
-)
-from a2a.utils import new_agent_text_message
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 from reportlab.lib import colors
@@ -48,6 +34,8 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from agent_base import emit_text, emit_text_and_file, make_card, serve
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(name)s] %(levelname)s %(message)s",
@@ -56,7 +44,6 @@ logging.basicConfig(
 log = logging.getLogger("Invoice Agent")
 
 PORT = 9005
-AGENT_CARD_PATH = "/.well-known/agent-card.json"
 INVOICES_DIR = Path(__file__).parent / "invoices"
 INVOICES_DIR.mkdir(exist_ok=True)
 DEFAULT_CUSTOMER = "Valued customer"
@@ -141,9 +128,6 @@ class InvoiceExecutor(AgentExecutor):
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         user_text = context.get_user_input()
         log.info("Invoice request received (%d chars)", len(user_text))
-        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
-        await updater.submit()
-        await updater.start_work()
 
         llm = make_llm().with_structured_output(InvoiceData)
         prompt = (
@@ -162,9 +146,8 @@ class InvoiceExecutor(AgentExecutor):
             inv: InvoiceData = await llm.ainvoke(prompt)
         except Exception as exc:
             log.exception("Extraction failed")
-            await updater.complete(new_agent_text_message(
-                f"Invoice could not be created: {exc}",
-                context.context_id, context.task_id))
+            await emit_text(event_queue, context,
+                            f"Invoice could not be created: {exc}")
             return
 
         booking_re = re.compile(r"[FHC]B-[0-9A-Fa-f]{6,}")
@@ -173,75 +156,57 @@ class InvoiceExecutor(AgentExecutor):
                  and booking_re.search(it.booking_number)]
         if not valid:
             log.info("No items with a real booking number -> no PDF.")
-            await updater.complete(new_agent_text_message(
+            await emit_text(
+                event_queue, context,
                 "No bindingly booked services - no invoice created (only a "
-                "non-binding offer).",
-                context.context_id, context.task_id))
+                "non-binding offer).")
             return
 
         path, filename = build_pdf(inv.customer or DEFAULT_CUSTOMER, valid)
         total = sum(i.price_eur for i in valid)
-        b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+        pdf_bytes = path.read_bytes()
         log.info("Invoice created: %s (%d items, %.2f EUR)",
                  filename, len(valid), total)
-
-        await updater.add_artifact(
-            [Part(root=FilePart(file=FileWithBytes(
-                bytes=b64, mime_type="application/pdf", name=filename)))],
-            name=filename,
-        )
-        await updater.complete(new_agent_text_message(
+        await emit_text_and_file(
+            event_queue, context,
             f"Invoice {filename} created ({len(valid)} items, "
             f"total {total:.2f} EUR).",
-            context.context_id, context.task_id))
+            pdf_bytes, filename, "application/pdf",
+        )
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
-        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
-        await updater.failed(new_agent_text_message(
-            "Cancellation not supported.",
-            context.context_id, context.task_id))
+        await emit_text(event_queue, context, "Cancellation not supported.")
 
 
-AGENT_CARD = AgentCard(
+AGENT_CARD = make_card(
     name="Invoice Agent",
     description=(
         "Specialized in invoices. Creates a total PDF invoice from "
         "bindingly booked travel services and returns it as a file."
     ),
-    version="1.0.0",
-    url=f"http://localhost:{PORT}",
-    capabilities=AgentCapabilities(streaming=False, push_notifications=False),
+    port=PORT,
     default_input_modes=["text/plain"],
     default_output_modes=["text/plain", "application/pdf"],
-    skills=[
-        AgentSkill(
-            id="invoice_generation",
-            name="Invoice generation",
-            description=(
-                "Creates a total PDF invoice from booked flight, hotel and "
-                "car rental services."
-            ),
-            tags=["invoice", "pdf", "billing", "receipt"],
-            input_modes=["text/plain"],
-            output_modes=["application/pdf", "text/plain"],
-            examples=[
-                "Create the total invoice for the booked trip",
-                "Invoice as PDF for flight, hotel and rental car",
-            ],
-        )
-    ],
+    skills=[{
+        "id": "invoice_generation",
+        "name": "Invoice generation",
+        "description": (
+            "Creates a total PDF invoice from booked flight, hotel and car "
+            "rental services."
+        ),
+        "tags": ["invoice", "pdf", "billing", "receipt"],
+        "input_modes": ["text/plain"],
+        "output_modes": ["application/pdf", "text/plain"],
+        "examples": [
+            "Create the total invoice for the booked trip",
+            "Invoice as PDF for flight, hotel and rental car",
+        ],
+    }],
 )
 
 
 def main() -> None:
-    handler = DefaultRequestHandler(
-        agent_executor=InvoiceExecutor(), task_store=InMemoryTaskStore()
-    )
-    app = A2AStarletteApplication(
-        agent_card=AGENT_CARD, http_handler=handler
-    ).build(agent_card_url=AGENT_CARD_PATH)
-    log.info("Starting invoice agent on http://localhost:%s", PORT)
-    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")
+    serve(AGENT_CARD, InvoiceExecutor(), PORT, "Invoice Agent")
 
 
 if __name__ == "__main__":
